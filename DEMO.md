@@ -2,12 +2,13 @@
 
 ## Quick Demo Setup
 
-The fastest way to try out KubeChat is using the demo docker-compose setup.
+The quickest way to try KubeChat is the demo Compose stack
+(`docker/docker-compose.simple.yml`).
 
 ### Prerequisites
 
 - Docker and Docker Compose installed
-- Ports 8080, 4222, 5432, and 50051-50054 available
+- Ports 8080, 4222, 6222, 8222, 5433, 6379, and 50051-50054 available
 
 ### Start the Demo
 
@@ -16,8 +17,13 @@ The fastest way to try out KubeChat is using the demo docker-compose setup.
 cd docker
 docker-compose -f docker-compose.simple.yml up --build
 ```
+(or run `./demo/start-demo.sh` from the repository root, which starts the same
+stack in the background). `docker compose` (v2) works the same as
+`docker-compose`.
 
-2. **Wait for all services to start** (usually takes 30-60 seconds)
+2. **Wait for all services to start.** The first run builds the five service
+images, which can take a few minutes. message-store-service then waits for
+PostgreSQL to become healthy, and chat-service and the gateway start after it.
 
 3. **Open the demo in your browser:**
 ```
@@ -33,10 +39,14 @@ The demo includes:
 - **Multiple user support**
 - **Pre-created demo users** for testing
 
+Media uploads are not part of the demo: its compose file has no object store.
+Use `docker/docker-compose.yml` (see [DEPLOYMENT.md](DEPLOYMENT.md)) for
+uploads.
+
 ### Testing the Demo
 
 #### Option 1: Use Pre-created Users
-The demo automatically creates these test users:
+The web page registers these test users when it loads:
 - Username: `alice`, Password: `password123`
 - Username: `bob`, Password: `password123`
 - Username: `charlie`, Password: `password123`
@@ -91,9 +101,10 @@ curl -X POST http://localhost:8080/login \
 
 ### WebSocket Testing
 
-Connect to WebSocket for real-time messaging:
+Connect to WebSocket for real-time messaging, using the `token` returned by
+`/login`:
 ```javascript
-const ws = new WebSocket('ws://localhost:8080/ws?user_id=YOUR_USER_ID');
+const ws = new WebSocket('ws://localhost:8080/ws?token=YOUR_JWT');
 
 // Send a message
 ws.send(JSON.stringify({
@@ -119,7 +130,9 @@ http://localhost:8222
 ```
 
 #### Service Logs
-View logs for any service:
+View logs for any service (the commands in this guide are run from the
+`docker/` directory; from the repository root use
+`-f docker/docker-compose.simple.yml`):
 ```bash
 # View all logs
 docker-compose -f docker-compose.simple.yml logs -f
@@ -157,7 +170,7 @@ docker-compose -f docker-compose.simple.yml down -v
 ### Troubleshooting
 
 #### Services not starting?
-- Check if ports are available: `netstat -tulpn | grep -E '(8080|4222|5432|5005[1-4])'`
+- Check if ports are available: `netstat -tulpn | grep -E '(8080|4222|6222|8222|5433|6379|5005[1-4])'` (Linux) or `lsof -nP -iTCP -sTCP:LISTEN | grep -E '(8080|4222|6222|8222|5433|6379|5005[1-4])'` (macOS)
 - Check logs: `docker-compose -f docker-compose.simple.yml logs`
 
 #### Can't connect to chat?
@@ -176,7 +189,7 @@ docker-compose -f docker-compose.simple.yml down -v
 
 ### Architecture in Demo
 
-The demo showcases the complete microservices architecture:
+The demo stack runs these services (without media storage):
 
 ```
 Browser (http://localhost:8080)
@@ -188,8 +201,12 @@ API Gateway (WebSocket + REST)
 │ Service     │ Service     │ Service         │
 └─────────────┴─────────────┴─────────────────┘
     ↓               ↓               ↓
-PostgreSQL    Message Store   NATS Messaging
-              Service         (Real-time)
+ (in memory)   Message Store      Redis
+               Service
+                   ↓
+              PostgreSQL
+
+NATS carries chat messages and presence events between the services.
 ```
 
-Each service runs in its own container and communicates via gRPC and NATS, demonstrating the scalable microservices pattern.
+Each service runs in its own container and communicates via gRPC and NATS.

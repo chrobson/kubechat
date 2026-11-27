@@ -9,9 +9,13 @@ if ! docker info >/dev/null 2>&1; then
     exit 1
 fi
 
-# Check if docker-compose is available
-if ! command -v docker-compose >/dev/null 2>&1; then
-    echo "❌ docker-compose is not installed. Please install docker-compose first."
+# Use Docker Compose v2 ("docker compose") or the standalone v1 binary
+if docker compose version >/dev/null 2>&1; then
+    COMPOSE="docker compose"
+elif command -v docker-compose >/dev/null 2>&1; then
+    COMPOSE="docker-compose"
+else
+    echo "❌ Docker Compose is not installed. Please install Docker Compose first."
     exit 1
 fi
 
@@ -19,7 +23,7 @@ fi
 cd "$(dirname "$0")/.." || exit 1
 
 echo "📦 Building and starting all services..."
-docker-compose -f docker/docker-compose.simple.yml up --build -d
+$COMPOSE -f docker/docker-compose.simple.yml up --build -d
 
 echo ""
 echo "⏳ Waiting for services to start..."
@@ -52,9 +56,10 @@ if curl -s http://localhost:8080 >/dev/null 2>&1; then
     echo "   - NATS Dashboard: http://localhost:8222"
     echo ""
     echo "🛑 To stop the demo:"
-    echo "   docker-compose -f docker/docker-compose.simple.yml down"
+    echo "   $COMPOSE -f docker/docker-compose.simple.yml down"
     echo ""
 else
     echo "❌ Failed to start the demo. Check the logs:"
-    echo "   docker-compose -f docker/docker-compose.simple.yml logs"
+    echo "   $COMPOSE -f docker/docker-compose.simple.yml logs"
+    exit 1
 fi
