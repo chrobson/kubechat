@@ -1,4 +1,4 @@
-.PHONY: proto clean build test vet fmt run-users run-chat run-presence run-messagestore run-media run-gateway deps
+.PHONY: proto clean build test cover vet fmt run-users run-chat run-presence run-messagestore run-media run-gateway deps
 
 # Generate protobuf files
 proto:
@@ -22,6 +22,13 @@ build:
 # Run unit tests (no external services required)
 test:
 	go test -race ./...
+
+# Run the service tests and write a coverage profile to coverage.out (the
+# generated protobuf packages are left out). Per-package figures are printed
+# by go test; open the HTML report with: go tool cover -html=coverage.out
+cover:
+	go test -race -coverprofile=coverage.out ./services/...
+	go tool cover -func=coverage.out | tail -n 1
 
 vet:
 	go vet ./...

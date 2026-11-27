@@ -36,8 +36,10 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      # Same command as "make cover": only the services have tests, and
+      # including the generated protobuf packages would drag the total down.
       - name: Test
-        run: go test -race -coverprofile=coverage.out ./...
+        run: go test -race -coverprofile=coverage.out ./services/...
 
       - name: Coverage summary
         run: go tool cover -func=coverage.out | tail -n 1
