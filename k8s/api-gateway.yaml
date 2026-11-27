@@ -30,6 +30,8 @@ spec:
           value: "chat-service:50053"
         - name: PRESENCE_SERVICE_URL
           value: "presence-service:50052"
+        - name: MEDIA_SERVICE_URL
+          value: "http://media-service:8081"
 ---
 apiVersion: v1
 kind: Service

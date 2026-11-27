@@ -1,0 +1,105 @@
+# S3-compatible object store used by media-service.
+# The credentials below are for local development only; replace them before
+# deploying anywhere shared.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: rustfs-credentials
+  namespace: kubechat
+type: Opaque
+stringData:
+  access-key: rustfsdev
+  secret-key: rustfsdevsecret
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rustfs-data
+  namespace: kubechat
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rustfs
+  namespace: kubechat
+spec:
+  replicas: 1
+  # The data volume is ReadWriteOnce, so the old pod has to go first.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: rustfs
+  template:
+    metadata:
+      labels:
+        app: rustfs
+    spec:
+      # The Service is called "rustfs" too, so service links would inject
+      # RUSTFS_PORT, RUSTFS_SERVICE_HOST and friends next to the server's own
+      # RUSTFS_* settings. The upstream chart turns them off as well.
+      enableServiceLinks: false
+      # The image runs as UID/GID 10001; fsGroup makes the volume writable.
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+      - name: rustfs
+        image: rustfs/rustfs:1.0.7
+        args: ["/data"]
+        ports:
+        - containerPort: 9000
+        - containerPort: 9001
+        env:
+        - name: RUSTFS_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: rustfs-credentials
+              key: access-key
+        - name: RUSTFS_SECRET_KEY
+          valueFrom:
+            secretKeyRef:
+              name: rustfs-credentials
+              key: secret-key
+        - name: RUSTFS_ADDRESS
+          value: ":9000"
+        - name: RUSTFS_CONSOLE_ENABLE
+          value: "true"
+        - name: RUSTFS_CONSOLE_ADDRESS
+          value: ":9001"
+        readinessProbe:
+          httpGet:
+            path: /health/ready
+            port: 9000
+          periodSeconds: 5
+        volumeMounts:
+        - name: rustfs-data
+          mountPath: /data
+      volumes:
+      - name: rustfs-data
+        persistentVolumeClaim:
+          claimName: rustfs-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rustfs
+  namespace: kubechat
+spec:
+  selector:
+    app: rustfs
+  ports:
+  - name: s3
+    port: 9000
+    targetPort: 9000
+  - name: console
+    port: 9001
+    targetPort: 9001
+  type: ClusterIP
