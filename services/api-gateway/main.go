@@ -611,103 +611,157 @@ func (g *Gateway) handleGetChatHistory(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(resp)
 }
 
+// demoPagePath is the static page served for every route not handled by the
+// gateway.
+const demoPagePath = "/app/demo/index.html"
+
+// envOr returns the value of the environment variable key, or def when the
+// variable is unset or empty.
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+// config holds the gateway settings read from the environment.
+type config struct {
+	metricsAddr string
+	usersURL    string
+	chatURL     string
+	presenceURL string
+	natsURL     string
+	mediaURL    string
+}
+
+// configFromEnv reads the gateway settings, falling back to the defaults for
+// a local setup.
+func configFromEnv() config {
+	return config{
+		metricsAddr: envOr("METRICS_ADDR_GATEWAY", ":9090"),
+		usersURL:    envOr("USERS_SERVICE_URL", "localhost:50051"),
+		chatURL:     envOr("CHAT_SERVICE_URL", "localhost:50053"),
+		presenceURL: envOr("PRESENCE_SERVICE_URL", "localhost:50052"),
+		natsURL:     envOr("NATS_URL", nats.DefaultURL),
+		mediaURL:    envOr("MEDIA_SERVICE_URL", "http://localhost:8081"),
+	}
+}
+
+// jwtSecretFromEnv returns JWT_SECRET, falling back to a demo secret.
+func jwtSecretFromEnv() string {
+	secret := os.Getenv("JWT_SECRET")
+	if secret == "" {
+		log.Println("WARNING: JWT_SECRET not set; using default for demo")
+		secret = "default_secret_change_me"
+	}
+	return secret
+}
+
+// registerCollectors registers the gateway metrics with reg.
+func registerCollectors(reg prometheus.Registerer) {
+	reg.MustRegister(wsConnections, wsMessages)
+}
+
+// registerMetricsRoute exposes the default Prometheus registry on mux.
+func registerMetricsRoute(mux *http.ServeMux) {
+	mux.Handle("/metrics", promhttp.Handler())
+}
+
+// dialService creates a lazily connecting, plaintext gRPC client for target.
+func dialService(target string) (*grpc.ClientConn, error) {
+	return grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+}
+
+// newMediaProxy returns a reverse proxy forwarding requests to rawURL.
+func newMediaProxy(rawURL string) (*httputil.ReverseProxy, error) {
+	remote, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	return httputil.NewSingleHostReverseProxy(remote), nil
+}
+
+func newGateway(
+	usersConn, chatConn, presenceConn grpc.ClientConnInterface,
+	bus messageBus,
+	proxy *httputil.ReverseProxy,
+	secret []byte,
+) *Gateway {
+	return &Gateway{
+		usersClient:    users.NewUsersServiceClient(usersConn),
+		chatClient:     chat.NewChatServiceClient(chatConn),
+		presenceClient: presence.NewPresenceServiceClient(presenceConn),
+		natsConn:       bus,
+		mediaProxy:     proxy,
+		clients:        make(map[string]*Client),
+		jwtSecret:      secret,
+	}
+}
+
+// registerRoutes registers the gateway's HTTP API on mux. Unmatched paths
+// serve the file at demoPage.
+func registerRoutes(mux *http.ServeMux, gateway *Gateway, demoPage string) {
+	mux.HandleFunc("/ws", gateway.handleWebSocket)
+	mux.HandleFunc("/login", gateway.handleLogin)
+	mux.HandleFunc("/register", gateway.handleRegister)
+	mux.HandleFunc("/upload", gateway.authMiddleware(func(w http.ResponseWriter, r *http.Request) {
+		gateway.mediaProxy.ServeHTTP(w, r)
+	}))
+	mux.HandleFunc("/user/", gateway.authMiddleware(gateway.handleGetUser))
+	mux.HandleFunc("/chat/history", gateway.authMiddleware(gateway.handleGetChatHistory))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, demoPage)
+	})
+}
+
 func main() {
 	// Metrics
-	prometheus.MustRegister(wsConnections, wsMessages)
-	metricsAddr := os.Getenv("METRICS_ADDR_GATEWAY")
-	if metricsAddr == "" {
-		metricsAddr = ":9090"
-	}
+	registerCollectors(prometheus.DefaultRegisterer)
+	cfg := configFromEnv()
 	go func() {
-		http.Handle("/metrics", promhttp.Handler())
-		log.Printf("Gateway metrics on %s", metricsAddr)
-		_ = http.ListenAndServe(metricsAddr, nil)
+		registerMetricsRoute(http.DefaultServeMux)
+		log.Printf("Gateway metrics on %s", cfg.metricsAddr)
+		_ = http.ListenAndServe(cfg.metricsAddr, nil)
 	}()
 	// Connect to gRPC services
-	usersURL := os.Getenv("USERS_SERVICE_URL")
-	if usersURL == "" {
-		usersURL = "localhost:50051"
-	}
-	usersConn, err := grpc.NewClient(usersURL, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	usersConn, err := dialService(cfg.usersURL)
 	if err != nil {
 		log.Fatalf("Failed to connect to users service: %v", err)
 	}
 	defer usersConn.Close()
 
-	chatURL := os.Getenv("CHAT_SERVICE_URL")
-	if chatURL == "" {
-		chatURL = "localhost:50053"
-	}
-	chatConn, err := grpc.NewClient(chatURL, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	chatConn, err := dialService(cfg.chatURL)
 	if err != nil {
 		log.Fatalf("Failed to connect to chat service: %v", err)
 	}
 	defer chatConn.Close()
 
-	presenceURL := os.Getenv("PRESENCE_SERVICE_URL")
-	if presenceURL == "" {
-		presenceURL = "localhost:50052"
-	}
-	presenceConn, err := grpc.NewClient(presenceURL, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	presenceConn, err := dialService(cfg.presenceURL)
 	if err != nil {
 		log.Fatalf("Failed to connect to presence service: %v", err)
 	}
 	defer presenceConn.Close()
 
 	// Connect to NATS
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = nats.DefaultURL
-	}
-	nc, err := nats.Connect(natsURL)
+	nc, err := nats.Connect(cfg.natsURL)
 	if err != nil {
 		log.Fatalf("Failed to connect to NATS: %v", err)
 	}
 	defer nc.Close()
 
 	// Media Proxy
-	mediaURL := os.Getenv("MEDIA_SERVICE_URL")
-	if mediaURL == "" {
-		mediaURL = "http://localhost:8081"
-	}
-	remote, err := url.Parse(mediaURL)
+	proxy, err := newMediaProxy(cfg.mediaURL)
 	if err != nil {
 		log.Fatalf("Failed to parse media URL: %v", err)
 	}
-	proxy := httputil.NewSingleHostReverseProxy(remote)
 
-	// JWT secret
-	secret := os.Getenv("JWT_SECRET")
-	if secret == "" {
-		log.Println("WARNING: JWT_SECRET not set; using default for demo")
-		secret = "default_secret_change_me"
-	}
-
-	gateway := &Gateway{
-		usersClient:    users.NewUsersServiceClient(usersConn),
-		chatClient:     chat.NewChatServiceClient(chatConn),
-		presenceClient: presence.NewPresenceServiceClient(presenceConn),
-		natsConn:       nc,
-		mediaProxy:     proxy,
-		clients:        make(map[string]*Client),
-		jwtSecret:      []byte(secret),
-	}
+	gateway := newGateway(usersConn, chatConn, presenceConn, nc, proxy, []byte(jwtSecretFromEnv()))
 
 	// Subscribe to user status updates
 	gateway.subscribeToUserStatus()
 
 	// HTTP routes
-	http.HandleFunc("/ws", gateway.handleWebSocket)
-	http.HandleFunc("/login", gateway.handleLogin)
-	http.HandleFunc("/register", gateway.handleRegister)
-	http.HandleFunc("/upload", gateway.authMiddleware(func(w http.ResponseWriter, r *http.Request) {
-		gateway.mediaProxy.ServeHTTP(w, r)
-	}))
-	http.HandleFunc("/user/", gateway.authMiddleware(gateway.handleGetUser))
-	http.HandleFunc("/chat/history", gateway.authMiddleware(gateway.handleGetChatHistory))
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, "/app/demo/index.html")
-	})
+	registerRoutes(http.DefaultServeMux, gateway, demoPagePath)
 
 	log.Println("API Gateway listening on :8080")
 	log.Fatal(http.ListenAndServe(":8080", nil))

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -38,6 +39,22 @@ type server struct {
 	mutex     sync.RWMutex
 	jwtSecret []byte
 	hashCost  int // bcrypt cost; zero means bcrypt.DefaultCost
+
+	// issueToken overrides token generation; nil means generateJWT.
+	issueToken func(userID string) (string, error)
+}
+
+const (
+	defaultMetricsAddr = ":9091"
+	// Must match the api-gateway fallback, otherwise issued tokens never verify.
+	defaultJWTSecret = "default_secret_change_me"
+)
+
+func newServer(jwtSecret string) *server {
+	return &server{
+		users:     make(map[string]*User),
+		jwtSecret: []byte(jwtSecret),
+	}
 }
 
 var (
@@ -141,7 +158,7 @@ func (s *server) LoginUser(ctx context.Context, req *users.LoginUserRequest) (*u
 	}
 
 	// Generate JWT token
-	token, err := s.generateJWT(user.ID)
+	token, err := s.newToken(user.ID)
 	if err != nil {
 		return &users.LoginUserResponse{
 			Success: false,
@@ -199,6 +216,13 @@ func generateUserID(username string) string {
 	return hex.EncodeToString(hash[:16]) // Use first 16 bytes
 }
 
+func (s *server) newToken(userID string) (string, error) {
+	if s.issueToken != nil {
+		return s.issueToken(userID)
+	}
+	return s.generateJWT(userID)
+}
+
 func (s *server) generateJWT(userID string) (string, error) {
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"user_id": userID,
@@ -209,42 +233,79 @@ func (s *server) generateJWT(userID string) (string, error) {
 	return tokenString, err
 }
 
-func main() {
-	// Metrics registry and endpoint
-	prometheus.MustRegister(loginSuccess, loginFailure)
-	metricsAddr := os.Getenv("METRICS_ADDR_USERS")
-	if metricsAddr == "" {
-		metricsAddr = ":9091"
+func metricsAddrFromEnv(getenv func(string) string) string {
+	if addr := getenv("METRICS_ADDR_USERS"); addr != "" {
+		return addr
 	}
+	return defaultMetricsAddr
+}
+
+func jwtSecretFromEnv(getenv func(string) string) string {
+	secret := getenv("JWT_SECRET")
+	if secret == "" {
+		log.Println("WARNING: JWT_SECRET not set; using default for demo")
+		secret = defaultJWTSecret
+	}
+	return secret
+}
+
+func registerMetrics(reg prometheus.Registerer) {
+	reg.MustRegister(loginSuccess, loginFailure)
+}
+
+// metricsMux registers h at /metrics on mux and returns mux. main passes
+// http.DefaultServeMux so handlers registered there by imported packages
+// (expvar, x/net/trace) stay reachable on the metrics port.
+func metricsMux(mux *http.ServeMux, h http.Handler) *http.ServeMux {
+	mux.Handle("/metrics", h)
+	return mux
+}
+
+func serveMetrics(addr string, h http.Handler) error {
+	log.Printf("Users metrics on %s", addr)
+	return http.ListenAndServe(addr, h)
+}
+
+// serve runs the gRPC server on lis until Serve fails or ctx is canceled,
+// in which case it stops gracefully and returns nil.
+func serve(ctx context.Context, lis net.Listener, srv *server) error {
+	gs := grpc.NewServer()
+	users.RegisterUsersServiceServer(gs, srv)
+
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		http.Handle("/metrics", promhttp.Handler())
-		log.Printf("Users metrics on %s", metricsAddr)
-		_ = http.ListenAndServe(metricsAddr, nil)
+		select {
+		case <-ctx.Done():
+			gs.GracefulStop()
+		case <-done:
+		}
 	}()
 
-	// JWT secret
-	secret := os.Getenv("JWT_SECRET")
-	if secret == "" {
-		// Must match the api-gateway fallback, otherwise issued tokens never verify.
-		log.Println("WARNING: JWT_SECRET not set; using default for demo")
-		secret = "default_secret_change_me"
+	// Serve reports ErrServerStopped when ctx was canceled before it started.
+	if err := gs.Serve(lis); !errors.Is(err, grpc.ErrServerStopped) {
+		return err
 	}
+	return nil
+}
+
+func main() {
+	// Metrics registry and endpoint
+	registerMetrics(prometheus.DefaultRegisterer)
+	metricsAddr := metricsAddrFromEnv(os.Getenv)
+	go func() {
+		_ = serveMetrics(metricsAddr, metricsMux(http.DefaultServeMux, promhttp.Handler()))
+	}()
+
+	secret := jwtSecretFromEnv(os.Getenv)
 
 	lis, err := net.Listen("tcp", ":50051")
 	if err != nil {
 		log.Fatalf("Failed to listen: %v", err)
 	}
 
-	s := grpc.NewServer()
-	userServer := &server{
-		users:     make(map[string]*User),
-		jwtSecret: []byte(secret),
-	}
-
-	users.RegisterUsersServiceServer(s, userServer)
-
 	log.Println("Users service listening on :50051")
-	if err := s.Serve(lis); err != nil {
+	if err := serve(context.Background(), lis, newServer(secret)); err != nil {
 		log.Fatalf("Failed to serve: %v", err)
 	}
 }

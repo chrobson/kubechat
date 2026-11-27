@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -150,42 +151,82 @@ func generateMessageID() string {
 	return hex.EncodeToString(bytes)
 }
 
+// config holds the service settings read from the environment.
+type config struct {
+	metricsAddr     string
+	natsURL         string
+	messageStoreURL string
+}
+
+// loadConfig builds the configuration using getenv to look up variables and
+// applies defaults for unset ones.
+func loadConfig(getenv func(string) string) config {
+	cfg := config{
+		metricsAddr:     getenv("METRICS_ADDR_CHAT"),
+		natsURL:         getenv("NATS_URL"),
+		messageStoreURL: getenv("MESSAGE_STORE_URL"),
+	}
+	if cfg.metricsAddr == "" {
+		cfg.metricsAddr = ":9092"
+	}
+	if cfg.natsURL == "" {
+		cfg.natsURL = nats.DefaultURL
+	}
+	if cfg.messageStoreURL == "" {
+		cfg.messageStoreURL = "localhost:50054"
+	}
+	return cfg
+}
+
+// registerMetricsHandler exposes the Prometheus metrics on mux.
+func registerMetricsHandler(mux *http.ServeMux) {
+	mux.Handle("/metrics", promhttp.Handler())
+}
+
+// dialMessageStore creates a message store client for the given target. The
+// returned closer releases the underlying connection.
+func dialMessageStore(target string) (messagestore.MessageStoreServiceClient, io.Closer, error) {
+	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, nil, err
+	}
+	return messagestore.NewMessageStoreServiceClient(conn), conn, nil
+}
+
+// newGRPCServer returns a gRPC server with the chat service registered.
+func newGRPCServer(pub publisher, store messagestore.MessageStoreServiceClient) *grpc.Server {
+	s := grpc.NewServer()
+	chat.RegisterChatServiceServer(s, &server{
+		natsConn:         pub,
+		messageStoreConn: store,
+	})
+	return s
+}
+
 func main() {
+	cfg := loadConfig(os.Getenv)
+
 	// Metrics
 	prometheus.MustRegister(publishLatency)
-	metricsAddr := os.Getenv("METRICS_ADDR_CHAT")
-	if metricsAddr == "" {
-		metricsAddr = ":9092"
-	}
 	go func() {
-		http.Handle("/metrics", promhttp.Handler())
-		log.Printf("Chat metrics on %s", metricsAddr)
-		_ = http.ListenAndServe(metricsAddr, nil)
+		registerMetricsHandler(http.DefaultServeMux)
+		log.Printf("Chat metrics on %s", cfg.metricsAddr)
+		_ = http.ListenAndServe(cfg.metricsAddr, nil)
 	}()
 
 	// Connect to NATS
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = nats.DefaultURL
-	}
-	nc, err := nats.Connect(natsURL)
+	nc, err := nats.Connect(cfg.natsURL)
 	if err != nil {
 		log.Fatalf("Failed to connect to NATS: %v", err)
 	}
 	defer nc.Close()
 
 	// Connect to message store service (optional)
-	var messageStoreConn messagestore.MessageStoreServiceClient
-	messageStoreURL := os.Getenv("MESSAGE_STORE_URL")
-	if messageStoreURL == "" {
-		messageStoreURL = "localhost:50054"
-	}
-	conn, err := grpc.NewClient(messageStoreURL, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	messageStoreConn, closer, err := dialMessageStore(cfg.messageStoreURL)
 	if err != nil {
 		log.Printf("Failed to connect to message store service: %v", err)
 	} else {
-		messageStoreConn = messagestore.NewMessageStoreServiceClient(conn)
-		defer conn.Close()
+		defer closer.Close()
 	}
 
 	lis, err := net.Listen("tcp", ":50053")
@@ -193,13 +234,7 @@ func main() {
 		log.Fatalf("Failed to listen: %v", err)
 	}
 
-	s := grpc.NewServer()
-	chatServer := &server{
-		natsConn:         nc,
-		messageStoreConn: messageStoreConn,
-	}
-
-	chat.RegisterChatServiceServer(s, chatServer)
+	s := newGRPCServer(nc, messageStoreConn)
 
 	log.Println("Chat service listening on :50053")
 	if err := s.Serve(lis); err != nil {

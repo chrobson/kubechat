@@ -124,27 +124,63 @@ func (s *server) GetOnlineUsers(ctx context.Context, req *presence.GetOnlineUser
 	}, nil
 }
 
-func main() {
-	// Connect to NATS
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = nats.DefaultURL
+// config holds the service settings read from the environment.
+type config struct {
+	natsURL   string
+	redisAddr string
+}
+
+// loadConfig builds the configuration using getenv to look up variables and
+// applies defaults for unset ones.
+func loadConfig(getenv func(string) string) config {
+	cfg := config{
+		natsURL:   getenv("NATS_URL"),
+		redisAddr: getenv("REDIS_ADDR"),
 	}
-	nc, err := nats.Connect(natsURL)
+	if cfg.natsURL == "" {
+		cfg.natsURL = nats.DefaultURL
+	}
+	if cfg.redisAddr == "" {
+		cfg.redisAddr = "localhost:6379"
+	}
+	return cfg
+}
+
+// newRedisClient connects to Redis at addr and verifies the connection.
+func newRedisClient(ctx context.Context, addr string) (*redis.Client, error) {
+	rdb := redis.NewClient(&redis.Options{
+		Addr: addr,
+	})
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		_ = rdb.Close()
+		return nil, err
+	}
+	return rdb, nil
+}
+
+// newGRPCServer returns a gRPC server with the presence service registered.
+func newGRPCServer(rdb *redis.Client, pub publisher) *grpc.Server {
+	s := grpc.NewServer()
+	presence.RegisterPresenceServiceServer(s, &server{
+		redisClient: rdb,
+		natsConn:    pub,
+	})
+	return s
+}
+
+func main() {
+	cfg := loadConfig(os.Getenv)
+
+	// Connect to NATS
+	nc, err := nats.Connect(cfg.natsURL)
 	if err != nil {
 		log.Fatalf("Failed to connect to NATS: %v", err)
 	}
 	defer nc.Close()
 
 	// Connect to Redis
-	redisAddr := os.Getenv("REDIS_ADDR")
-	if redisAddr == "" {
-		redisAddr = "localhost:6379"
-	}
-	rdb := redis.NewClient(&redis.Options{
-		Addr: redisAddr,
-	})
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
+	rdb, err := newRedisClient(context.Background(), cfg.redisAddr)
+	if err != nil {
 		log.Fatalf("Failed to connect to Redis: %v", err)
 	}
 	defer rdb.Close()
@@ -154,13 +190,7 @@ func main() {
 		log.Fatalf("Failed to listen: %v", err)
 	}
 
-	s := grpc.NewServer()
-	presenceServer := &server{
-		redisClient: rdb,
-		natsConn:    nc,
-	}
-
-	presence.RegisterPresenceServiceServer(s, presenceServer)
+	s := newGRPCServer(rdb, nc)
 
 	log.Println("Presence service listening on :50052")
 	if err := s.Serve(lis); err != nil {

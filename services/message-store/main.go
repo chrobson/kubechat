@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -22,10 +23,15 @@ import (
 	messagestore "kubechat/proto/messagestore"
 )
 
+// subscriber is the subset of *nats.Conn used by the message store.
+type subscriber interface {
+	Subscribe(subject string, cb nats.MsgHandler) (*nats.Subscription, error)
+}
+
 type server struct {
 	messagestore.UnimplementedMessageStoreServiceServer
 	db       *sql.DB
-	natsConn *nats.Conn
+	natsConn subscriber
 }
 
 var (
@@ -208,26 +214,7 @@ func (s *server) DeleteMessage(ctx context.Context, req *messagestore.DeleteMess
 
 func (s *server) subscribeToMessages() {
 	_, err := s.natsConn.Subscribe("chat.messages.*", func(msg *nats.Msg) {
-		var message chat.Message
-		err := json.Unmarshal(msg.Data, &message)
-		if err != nil {
-			log.Printf("Failed to unmarshal message: %v", err)
-			return
-		}
-
-		// Store the message
-		storeReq := &messagestore.StoreMessageRequest{
-			MessageId:   message.MessageId,
-			SenderId:    message.SenderId,
-			RecipientId: message.RecipientId,
-			Content:     message.Content,
-			Timestamp:   message.Timestamp,
-		}
-
-		_, err = s.StoreMessage(context.Background(), storeReq)
-		if err != nil {
-			log.Printf("Failed to store message from NATS: %v", err)
-		}
+		s.handleChatMessage(msg.Data)
 	})
 
 	if err != nil {
@@ -237,39 +224,63 @@ func (s *server) subscribeToMessages() {
 	}
 }
 
-func initDB() (*sql.DB, error) {
-	// Get database connection string from environment
-	dbHost := os.Getenv("DB_HOST")
-	if dbHost == "" {
-		dbHost = "postgres" // Docker service name
+// handleChatMessage persists a chat message received from NATS.
+func (s *server) handleChatMessage(data []byte) {
+	var message chat.Message
+	err := json.Unmarshal(data, &message)
+	if err != nil {
+		log.Printf("Failed to unmarshal message: %v", err)
+		return
 	}
 
-	dbPort := os.Getenv("DB_PORT")
-	if dbPort == "" {
-		dbPort = "5432"
+	// Store the message
+	storeReq := &messagestore.StoreMessageRequest{
+		MessageId:   message.MessageId,
+		SenderId:    message.SenderId,
+		RecipientId: message.RecipientId,
+		Content:     message.Content,
+		Timestamp:   message.Timestamp,
 	}
 
-	dbUser := os.Getenv("DB_USER")
-	if dbUser == "" {
-		dbUser = "user"
+	_, err = s.StoreMessage(context.Background(), storeReq)
+	if err != nil {
+		log.Printf("Failed to store message from NATS: %v", err)
 	}
+}
 
-	dbPassword := os.Getenv("DB_PASSWORD")
-	if dbPassword == "" {
-		dbPassword = "password"
+// envOr returns the value of the environment variable key or def when it is
+// not set or empty.
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
 	}
+	return def
+}
 
-	dbName := os.Getenv("DB_NAME")
-	if dbName == "" {
-		dbName = "kubechat"
-	}
+// dbConnStr builds the database connection string from the environment.
+func dbConnStr() string {
+	dbHost := envOr("DB_HOST", "postgres") // Docker service name
+	dbPort := envOr("DB_PORT", "5432")
+	dbUser := envOr("DB_USER", "user")
+	dbPassword := envOr("DB_PASSWORD", "password")
+	dbName := envOr("DB_NAME", "kubechat")
 
-	connStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable",
+	return fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable",
 		dbUser, dbPassword, dbHost, dbPort, dbName)
+}
+
+func initDB() (*sql.DB, error) {
+	return connectDB(sql.Open)
+}
+
+// connectDB opens the database with the given opener, checks the connection
+// and creates the schema.
+func connectDB(open func(driverName, dsn string) (*sql.DB, error)) (*sql.DB, error) {
+	connStr := dbConnStr()
 
 	log.Printf("Attempting to connect to database: %s", connStr)
 
-	db, err := sql.Open("postgres", connStr)
+	db, err := open("postgres", connStr)
 	if err != nil {
 		log.Printf("Failed to open database connection: %v", err)
 		return nil, err
@@ -283,7 +294,19 @@ func initDB() (*sql.DB, error) {
 		return nil, err
 	}
 
-	// Create messages table
+	err = createSchema(db)
+	if err != nil {
+		log.Printf("Failed to create table: %v", err)
+		db.Close()
+		return nil, err
+	}
+
+	log.Println("Successfully connected to database and created tables")
+	return db, nil
+}
+
+// createSchema creates the messages table when it does not exist.
+func createSchema(db *sql.DB) error {
 	createTableQuery := `
 		CREATE TABLE IF NOT EXISTS messages (
 			id SERIAL PRIMARY KEY,
@@ -295,52 +318,13 @@ func initDB() (*sql.DB, error) {
 			created_at TIMESTAMP NOT NULL
 		)`
 
-	_, err = db.Exec(createTableQuery)
-	if err != nil {
-		log.Printf("Failed to create table: %v", err)
-		db.Close()
-		return nil, err
-	}
-
-	log.Println("Successfully connected to database and created tables")
-	return db, nil
+	_, err := db.Exec(createTableQuery)
+	return err
 }
 
-func main() {
-	// Metrics
-	prometheus.MustRegister(dbQueryLatency)
-	metricsAddr := os.Getenv("METRICS_ADDR_STORE")
-	if metricsAddr == "" {
-		metricsAddr = ":9093"
-	}
-	go func() {
-		http.Handle("/metrics", promhttp.Handler())
-		log.Printf("Message-store metrics on %s", metricsAddr)
-		_ = http.ListenAndServe(metricsAddr, nil)
-	}()
-
-	// Connect to database
-	db, err := initDB()
-	if err != nil {
-		log.Printf("Database connection failed, running without persistence: %v", err)
-	}
-
-	// Connect to NATS
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = nats.DefaultURL
-	}
-	nc, err := nats.Connect(natsURL)
-	if err != nil {
-		log.Fatalf("Failed to connect to NATS: %v", err)
-	}
-	defer nc.Close()
-
-	lis, err := net.Listen("tcp", ":50054")
-	if err != nil {
-		log.Fatalf("Failed to listen: %v", err)
-	}
-
+// run serves the gRPC API on lis until serving fails or ctx is cancelled, in
+// which case it stops gracefully and returns nil.
+func run(ctx context.Context, lis net.Listener, db *sql.DB, nc subscriber) error {
 	s := grpc.NewServer()
 	messageStoreServer := &server{
 		db:       db,
@@ -354,8 +338,53 @@ func main() {
 
 	messagestore.RegisterMessageStoreServiceServer(s, messageStoreServer)
 
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			s.GracefulStop()
+		case <-done:
+		}
+	}()
+
+	// Serve reports ErrServerStopped when ctx was cancelled before it started.
+	if err := s.Serve(lis); !errors.Is(err, grpc.ErrServerStopped) {
+		return err
+	}
+	return nil
+}
+
+func main() {
+	// Metrics
+	prometheus.MustRegister(dbQueryLatency)
+	metricsAddr := envOr("METRICS_ADDR_STORE", ":9093")
+	go func() {
+		http.Handle("/metrics", promhttp.Handler())
+		log.Printf("Message-store metrics on %s", metricsAddr)
+		_ = http.ListenAndServe(metricsAddr, nil)
+	}()
+
+	// Connect to database
+	db, err := initDB()
+	if err != nil {
+		log.Printf("Database connection failed, running without persistence: %v", err)
+	}
+
+	// Connect to NATS
+	nc, err := nats.Connect(envOr("NATS_URL", nats.DefaultURL))
+	if err != nil {
+		log.Fatalf("Failed to connect to NATS: %v", err)
+	}
+	defer nc.Close()
+
+	lis, err := net.Listen("tcp", ":50054")
+	if err != nil {
+		log.Fatalf("Failed to listen: %v", err)
+	}
+
 	log.Println("Message store service listening on :50054")
-	if err := s.Serve(lis); err != nil {
+	if err := run(context.Background(), lis, db, nc); err != nil {
 		log.Fatalf("Failed to serve: %v", err)
 	}
 }
