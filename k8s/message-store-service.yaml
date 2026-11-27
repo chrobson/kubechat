@@ -13,6 +13,15 @@ spec:
       labels:
         app: message-store-service
     spec:
+      # The service checks the database once at startup and runs without
+      # persistence when that fails, so it waits here until Postgres answers.
+      initContainers:
+      - name: wait-for-postgres
+        image: postgres:13
+        command:
+        - sh
+        - -c
+        - until pg_isready -h postgres -p 5432 -U user -d kubechat; do sleep 2; done
       containers:
       - name: message-store-service
         image: kubechat/message-store-service:latest

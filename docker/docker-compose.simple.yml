@@ -21,6 +21,15 @@ services:
       - "5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    # Probed over TCP on purpose: while a new data directory is initialised the
+    # image runs a temporary server on the Unix socket only, which is stopped
+    # again before the real one starts.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U user -d kubechat"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
 
   users-service:
     build:
@@ -56,11 +65,13 @@ services:
       dockerfile: docker/Dockerfile.messagestore
     ports:
       - "50054:50054"
+    # The service checks the database once at startup and runs without
+    # persistence when that fails, so it must not start before Postgres is up.
     depends_on:
       nats:
         condition: service_started
       postgres:
-        condition: service_started
+        condition: service_healthy
     environment:
       - DATABASE_URL=postgres://user:password@postgres:5432/kubechat?sslmode=disable
       - NATS_URL=nats://nats:4222

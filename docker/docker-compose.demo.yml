@@ -23,8 +23,11 @@ services:
       - "5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    # Probed over TCP on purpose: while a new data directory is initialised the
+    # image runs a temporary server on the Unix socket only, which is stopped
+    # again before the real one starts.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U user -d kubechat"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U user -d kubechat"]
       interval: 10s
       timeout: 5s
       retries: 5
